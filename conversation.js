@@ -5,6 +5,7 @@
 
 const fs = require("fs");
 const path = require("path");
+const axios = require("axios");
 const { generateSmartReply } = require("./ai-service");
 const { recordEnquiry, resolveEnquiry } = require("./reminders");
 
@@ -273,6 +274,52 @@ function findCategory(input) {
     if (cat.synonyms.some((s) => clean === s || clean.includes(s))) return cat.key;
   }
   return null;
+}
+
+// ---------------------------------------------------------------------
+// Live Billing Server Integration (CleanBill Pro — My Mercury Dry Cleaners)
+// ---------------------------------------------------------------------
+async function fetchBillingOrderStatus({ orderNo = "", phone = "", query = "" }) {
+  const baseUrl = (process.env.BILLING_API_URL || "").trim().replace(/\/+$/, "");
+  const apiKey = (process.env.BILLING_BOT_API_KEY || "").trim();
+  if (!baseUrl || !apiKey) return { configured: false };
+  try {
+    const res = await axios.get(`${baseUrl}/api/bot/order-status`, {
+      params: {
+        ...(orderNo ? { order_no: orderNo } : {}),
+        ...(phone ? { phone } : {}),
+        ...(query ? { q: query } : {}),
+      },
+      headers: { "X-Bot-Api-Key": apiKey },
+      timeout: 7000,
+    });
+    return { configured: true, ok: true, data: res.data };
+  } catch (err) {
+    console.warn("Billing API order-status error:", err?.response?.status || err.message);
+    return { configured: true, ok: false, error: err?.response?.data?.error || err.message };
+  }
+}
+
+async function fetchBillingPendingDues(phone) {
+  const baseUrl = (process.env.BILLING_API_URL || "").trim().replace(/\/+$/, "");
+  const apiKey = (process.env.BILLING_BOT_API_KEY || "").trim();
+  if (!baseUrl || !apiKey) return { configured: false };
+  try {
+    const res = await axios.get(`${baseUrl}/api/bot/pending-dues`, {
+      params: { phone },
+      headers: { "X-Bot-Api-Key": apiKey },
+      timeout: 7000,
+    });
+    return { configured: true, ok: true, data: res.data };
+  } catch (err) {
+    console.warn("Billing API pending-dues error:", err?.response?.status || err.message);
+    return { configured: true, ok: false, error: err?.response?.data?.error || err.message };
+  }
+}
+
+function extractOrderNoCandidate(text) {
+  const m = String(text || "").match(/\b([A-Za-z]{1,3}-?\d{3,6})\b/);
+  return m ? m[1].toUpperCase() : "";
 }
 
 const ORDER_STATUS_LOOKUP = {};
@@ -614,18 +661,30 @@ async function handleMessage(phone, rawText, metadata = {}) {
     return [SOCIAL_MEDIA_TEXT, ...menuFooter()];
   }
 
-  // 1d. Order Status Inquiry (Strictly Bill Number Only)
+  // 1d. Order Status Inquiry (Live Billing Lookup + Bill Number fallback)
   const orderTriggers = [
     "order status", "bill status", "order check", "bill check", "ready hua",
     "ready hue", "ready ho gaye", "kapde ready", "status bataye", "status batao",
     "bill no", "order no", "bill number", "order number"
   ];
+  const directOrd1d = extractOrderNoCandidate(text);
   if (orderTriggers.some((o) => lower.includes(o))) {
-    session.step = "awaiting_order_number";
     resolveEnquiry(phone);
+    if (directOrd1d) {
+      const live = await fetchBillingOrderStatus({ orderNo: directOrd1d, query: text });
+      if (live.configured && live.ok && live.data?.reply_text) {
+        return [live.data.reply_text, ...menuFooter()];
+      }
+    }
+    const liveByPhone = await fetchBillingOrderStatus({ phone, query: text });
+    if (liveByPhone.configured && liveByPhone.ok && liveByPhone.data?.found && liveByPhone.data?.reply_text) {
+      return [liveByPhone.data.reply_text, ...menuFooter()];
+    }
+    session.step = "awaiting_order_number";
     return [
       "📦 *Order / Bill Status Check*\n\n" +
-      "कृपया अपना *Bill Number* या *Order Number* (उदा. 1052 या ORD101) लिखकर भेजें, मैं तुरंत स्थिति चेक कर देती हूँ! 😊"
+      "कृपया अपना *Bill Number* या *Order Number* (उदा. *A33794* या *CB-1001*) लिखकर भेजें!\n" +
+      "👉 या सिर्फ *MY* लिखें — मैं आपके इस WhatsApp नंबर से आपके सभी आर्डर चेक कर दूँगी! 😊"
     ];
   }
 
@@ -708,10 +767,19 @@ async function handleMessage(phone, rawText, metadata = {}) {
   }
 
   if (session.step === "awaiting_order_number") {
-    const orderNumber = text.toUpperCase();
-    const status = ORDER_STATUS_LOOKUP[orderNumber];
+    const inputClean = text.trim();
+    const isMyOrders = /^(my|mera|mere|status|all|check|haan|yes)$/i.test(inputClean);
+    const orderNumber = isMyOrders ? "" : (extractOrderNoCandidate(inputClean) || inputClean.toUpperCase());
     resetSession(phone);
 
+    const live = await fetchBillingOrderStatus(
+      isMyOrders ? { phone } : { orderNo: orderNumber, phone, query: inputClean }
+    );
+    if (live.configured && live.ok && live.data?.reply_text) {
+      return [live.data.reply_text, ...menuFooter()];
+    }
+
+    const status = ORDER_STATUS_LOOKUP[orderNumber];
     if (status) {
       return [
         `📦 *Order ${orderNumber} Status:*\n\n✅ ${status}\n\n📍 ${SHOP_NAME}, Mahoba\n📞 संपर्क: ${SHOP_PHONE}`,
@@ -719,9 +787,10 @@ async function handleMessage(phone, rawText, metadata = {}) {
       ];
     }
     return [
-      `📦 *Order ${orderNumber} Status:*\n\n` +
-      `हमने आपका आर्डर नंबर नोट कर लिया है। हमारी टीम तुरंत आपके आर्डर की स्थिति चेक कर आपको अपडेट करेगी।\n\n` +
-      `📞 तत्काल जानकारी के लिए आप दुकान पर सीधे कॉल भी कर सकते हैं: *${SHOP_PHONE}*`,
+      `📦 *Order ${orderNumber || "Status"}:*\n\n` +
+      (live.configured
+        ? `अभी हमारा बिलिंग कंप्यूटर ऑफलाइन/कनेक्ट नहीं हो पा रहा है। कृपया कुछ देर बाद प्रयास करें या सीधे कॉल करें: *${SHOP_PHONE}*`
+        : `हमने आपका आर्डर नंबर नोट कर लिया है। हमारी टीम तुरंत आपके आर्डर की स्थिति चेक कर आपको अपडेट करेगी।\n\n📞 तत्काल जानकारी के लिए सीधे कॉल भी कर सकते हैं: *${SHOP_PHONE}*`),
       ...menuFooter()
     ];
   }
@@ -739,13 +808,30 @@ async function handleMessage(phone, rawText, metadata = {}) {
     session.step = "awaiting_order_number";
     return [
       "📦 *आर्डर स्टेटस चेक (Order Status)*\n\n" +
-      "कृपया अपना *Order Number* या *Bill Number* टाइप करके भेजें (उदा. ORD101 या 1052):"
+      "कृपया अपना *Order Number* या *Bill Number* टाइप करके भेजें (उदा. *A33794* या *CB-1001*)\n" +
+      "👉 या सिर्फ *MY* लिखकर भेजें — मैं आपके इस WhatsApp नंबर से आपके सभी आर्डर चेक कर दूँगी!"
     ];
   }
   if (text === "7") return [ESCALATION_TEXT, ...menuFooter()];
   if (text === "8") {
     recordEnquiry(phone, "Blanket Upcoming Winter Offer (₹50 OFF)", { rawQuery: text, customerName });
     return [getOfferMessage(), ...menuFooter()];
+  }
+
+  // 5b. Direct Order Number / Balance Due Check (Live Billing API before generic LLM)
+  const directOrderNo = extractOrderNoCandidate(text);
+  const asksBalance = /(balance|pending|due|baki|baaki|kitna paisa|udhar)/i.test(lower);
+  if (asksBalance && !directOrderNo) {
+    const dueRes = await fetchBillingPendingDues(phone);
+    if (dueRes.configured && dueRes.ok && dueRes.data?.reply_text) {
+      return [dueRes.data.reply_text, ...menuFooter()];
+    }
+  }
+  if (directOrderNo) {
+    const live = await fetchBillingOrderStatus({ orderNo: directOrderNo, query: text });
+    if (live.configured && live.ok && live.data?.reply_text) {
+      return [live.data.reply_text, ...menuFooter()];
+    }
   }
 
   // 5. Intelligent AI Response (Gemini 2.0 Flash / Groq Llama 3.3)
